@@ -1,6 +1,16 @@
 /* ============================================================
-   ArcFace 人脸比对台 — 扁平化主题（默认明亮蓝）
+   人脸比对台 — 扁平化主题（默认明亮蓝）
    ============================================================ */
+
+.engine-picker { padding: 0 24px 16px; }
+.engine-picker label { display: block; margin-bottom: 8px; font-weight: 600; }
+.engine-picker label[hidden],
+.engine-picker select[hidden] { display: none; }
+.engine-picker select { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--input-bg); color: var(--text); }
+.engine-picker p { margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.user-main .link { font-size: 12px; margin-top: 6px; }
+#registration-status { overflow-wrap: anywhere; }
+#live-stages { overflow-wrap: anywhere; }
 
 :root {
   color-scheme: light;
@@ -918,7 +928,7 @@ main {
 
 .result-card .result-body { min-width: 0; flex: 1; }
 .result-card h3 { margin: 0; font-size: 15px; font-weight: 620; }
-.result-card p { margin: 4px 0 0; font-size: 12.5px; color: var(--muted-2); line-height: 1.6; }
+.result-card p { margin: 4px 0 0; font-size: 12.5px; color: var(--muted-2); line-height: 1.6; overflow-wrap: anywhere; }
 
 .result-card.success {
   border-color: var(--success-border);

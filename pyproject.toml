@@ -1,9 +1,9 @@
 [project]
 name = "arcface-console"
 version = "1.0.0"
-description = "ArcFace 人脸注册与 1:1 比对台（FastAPI + 虹软 ArcFace 3.0 Windows x64）"
+description = "人脸注册与 1:1 比对台（FastAPI + InsightFace，可选 ArcFace）"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
@@ -11,6 +11,26 @@ dependencies = [
     "numpy>=2.0",
 ]
 
+[project.optional-dependencies]
+insightface-gpu = [
+    "insightface==2.1",
+    "onnxruntime-gpu[cuda,cudnn]==1.32.0",
+]
+
+[dependency-groups]
+dev = ["pytest==9.2.0", "httpx>=0.28"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# 临时目录固定到 .tmp，避免 pytest 在项目根累积残留
+addopts = "--basetemp=.tmp/pytest"
+
 [tool.uv]
 # 本项目是应用而不是可安装的库，uv 只管理依赖，不构建/安装项目本身
 package = false
+# insightface 元数据声明 CPU onnxruntime，会与 onnxruntime-gpu 冲突；
+# 排除该依赖，统一由 insightface-gpu extra 提供 GPU 运行时（Windows / Linux 一致）。
+exclude-dependencies = [
+    { package = { name = "insightface" }, dependencies = ["onnxruntime"] },
+]

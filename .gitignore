@@ -8,3 +8,8 @@ asf_install.dat
 ArcFace64.dat
 fr_sdk_*.dat
 *.log
+models/
+.pytest_cache/
+pytest-of-*/
+arcface-tests-*/
+*.pre-v2.bak

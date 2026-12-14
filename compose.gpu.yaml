@@ -1,0 +1,14 @@
+# GPU 覆写文件：与 compose.yaml 叠加使用
+#   docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
+# 需要宿主安装 NVIDIA 驱动与 nvidia-container-toolkit。
+services:
+  app:
+    environment:
+      INSIGHTFACE_DEVICE: ${INSIGHTFACE_DEVICE:-cuda}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

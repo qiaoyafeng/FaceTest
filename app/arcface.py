@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import ctypes
-import io
 import os
 import threading
 from ctypes import (
@@ -38,9 +37,11 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 from . import config
+from .engines.base import FaceBox, ImageDecodeError
+from .images import decode_image
 
 # ------------------------------------------------------------------ 常量
 ASF_FACE_DETECT = 0x00000001
@@ -211,36 +212,6 @@ class ASF_Face3DAngle(Structure):
 
 # ------------------------------------------------------------------ 结果对象
 @dataclass
-class FaceBox:
-    left: int
-    top: int
-    right: int
-    bottom: int
-    orient: int = 1
-
-    @property
-    def width(self) -> int:
-        return self.right - self.left
-
-    @property
-    def height(self) -> int:
-        return self.bottom - self.top
-
-    @property
-    def area(self) -> int:
-        return max(0, self.width) * max(0, self.height)
-
-    def as_dict(self) -> dict:
-        return {
-            "left": self.left,
-            "top": self.top,
-            "right": self.right,
-            "bottom": self.bottom,
-            "orient": self.orient,
-        }
-
-
-@dataclass
 class EnrollResult:
     feature: bytes
     box: FaceBox
@@ -279,10 +250,6 @@ class NoFaceError(ArcFaceError):
 
 
 class MultiFaceError(ArcFaceError):
-    pass
-
-
-class ImageDecodeError(ArcFaceError):
     pass
 
 
@@ -352,34 +319,6 @@ def _load_library() -> ctypes.CDLL:
     ]
     lib.ASFFaceFeatureCompare.restype = c_long
     return lib
-
-
-def decode_image(data: bytes) -> tuple[np.ndarray, int, int]:
-    """把任意常见图片解码为 BGR24、宽度 4 字节对齐的连续数组。"""
-    if not data:
-        raise ImageDecodeError("图片数据为空")
-    try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
-    except Exception as exc:  # noqa: BLE001
-        raise ImageDecodeError("无法解析图片，请使用 JPG / PNG / BMP 格式") from exc
-
-    image = ImageOps.exif_transpose(image)
-    if image.mode != "RGB":
-        image = image.convert("RGB")
-
-    if max(image.size) > config.MAX_IMAGE_SIDE:
-        image.thumbnail((config.MAX_IMAGE_SIDE, config.MAX_IMAGE_SIDE), Image.LANCZOS)
-
-    array = np.asarray(image)
-    if array.ndim != 3 or array.shape[2] != 3:
-        raise ImageDecodeError("图片颜色格式不支持")
-    height, width = array.shape[:2]
-    width -= width % 4  # SDK 要求宽度 4 字节对齐
-    if width < 16 or height < 16:
-        raise ImageDecodeError("图片尺寸过小")
-    bgr = np.ascontiguousarray(array[:, :width, ::-1])
-    return bgr, width, height
 
 
 def _largest_index(boxes: list[FaceBox]) -> int:
@@ -568,8 +507,8 @@ class FaceEngine:
         self._message = "人脸引擎已就绪"
 
         threshold = ASF_LivenessThreshold()
-        threshold.thresholdmodel_BGR = 0.5
-        threshold.thresholdmodel_IR = 0.7
+        threshold.thresholdmodel_BGR = config.settings.arcsoft_liveness_threshold
+        threshold.thresholdmodel_IR = config.settings.arcsoft_ir_liveness_threshold
         try:
             self._lib.ASFSetLivenessParam(handle, byref(threshold))
         except Exception:  # noqa: BLE001

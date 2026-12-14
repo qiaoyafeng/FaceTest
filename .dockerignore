@@ -1,0 +1,15 @@
+.venv/
+.tmp/
+data/
+models/
+native/
+tests/
+.pytest_cache/
+pytest-of-*/
+arcface-tests-*/
+__pycache__/
+*.pyc
+.git/
+.env
+*.db
+docker-compose.override.yaml

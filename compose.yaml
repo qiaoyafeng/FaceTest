@@ -1,0 +1,21 @@
+# CPU 可直接运行；GPU 请叠加 compose.gpu.yaml：
+#   GPU: docker compose -f compose.yaml -f compose.gpu.yaml up -d --build
+#   CPU: docker compose up -d --build
+# 容器名、镜像名、端口与挂载路径均由 .env 控制（见 .env.example）。
+services:
+  app:
+    build: .
+    image: ${APP_IMAGE:-face-check:latest}
+    container_name: ${APP_CONTAINER_NAME:-face-check}
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      ARCFACE_DATA_DIR: /app/data
+      INSIGHTFACE_MODEL_ROOT: /app/models/insightface
+      INSIGHTFACE_DEVICE: ${INSIGHTFACE_DEVICE:-auto}
+    volumes:
+      - ${APP_DATA_DIR:-./data}:/app/data
+      - ${APP_MODELS_DIR:-./models}:/app/models
+    restart: unless-stopped

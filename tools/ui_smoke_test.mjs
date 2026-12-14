@@ -13,9 +13,10 @@ import path from "node:path";
 import process from "node:process";
 
 const APP_URL = process.argv[2] || "http://127.0.0.1:8123/";
+const FIXTURE = process.argv.includes("--fixture");
 const CHROME =
   process.env.CHROME_PATH || "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
-const PORT = 9333;
+const PORT = 10000 + Math.floor(Math.random() * 40000);
 const OUT_DIR = path.resolve(".tmp");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -32,7 +33,7 @@ function launchChrome() {
     "--use-fake-device-for-media-stream",
     "--window-size=1440,1200",
     "--force-device-scale-factor=1",
-    `--user-data-dir=${path.join(OUT_DIR, "chrome-ui-profile")}`,
+    `--user-data-dir=${fs.mkdtempSync(path.join(OUT_DIR, "chrome-fixture-"))}`,
     "about:blank",
   ];
   const child = spawn(CHROME, args, { stdio: "ignore" });
@@ -123,6 +124,11 @@ async function waitFor(cdp, expression, timeout = 15000, interval = 300) {
 
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
+  if (FIXTURE) {
+    const response = await fetch(new URL("/__fixture", APP_URL));
+    const fixture = await response.json();
+    if (!response.ok || !fixture.data_dir?.includes(".tmp")) throw new Error("双引擎验收只允许专用临时 fake 服务");
+  }
   const chrome = launchChrome();
   try {
     const target = await getTarget();
@@ -140,7 +146,7 @@ async function main() {
     await sleep(3500);
 
     const title = await cdp.evaluate("document.title");
-    check(title.includes("ArcFace"), "页面加载成功", title);
+    check(title.includes("人脸比对台"), "页面加载成功", title);
 
     const sdkState = await cdp.evaluate(`(() => {
       const pill = document.querySelector('#sdk-pill');
@@ -160,6 +166,9 @@ async function main() {
       );
     }
     check(live, "摄像头已打开（假摄像头）");
+    const mediaLabel = await cdp.evaluate(`document.querySelector('#reg-video').srcObject?.getVideoTracks()[0]?.label || ''`);
+    check(/fake/i.test(mediaLabel), "确认 Chrome 合成媒体设备", mediaLabel);
+    if (!/fake/i.test(mediaLabel)) throw new Error("不是合成设备，禁止继续采集");
     await cdp.screenshot("ui-1-register-camera.png");
 
     if (live) {
@@ -183,6 +192,10 @@ async function main() {
         `document.querySelectorAll('#user-list .user-row').length`
       );
       check(userCount > 0, "注册成功并出现在人员列表", `count=${userCount}`);
+      const registered = await cdp.evaluate(`fetch('/api/users').then(r=>r.json()).then(x=>x.items.find(u=>u.name===${JSON.stringify(name)}))`);
+      check(!!registered, "注册响应对应一个人员");
+      if (!registered) throw new Error("注册人员不存在");
+      if (FIXTURE) check(registered.features.length === 2, "一次注册保存独立双特征", JSON.stringify(registered.features.map(f=>f.engine)));
       await cdp.screenshot("ui-3-register-done.png");
 
       // 进入比对页，选择第一个人员
@@ -203,9 +216,7 @@ async function main() {
       check(targetText.includes("比对对象"), "已选中比对人员", targetText);
       await cdp.screenshot("ui-4-verify-selected.png");
 
-      const rowsBefore = await cdp.evaluate(
-        `document.querySelectorAll('#records-body tr').length`
-      );
+      const rowsBefore = await cdp.evaluate(`fetch('/api/records').then(r=>r.json()).then(x=>x.total)`);
 
       const immediate = await cdp.evaluate(`(() => {
         document.querySelector('#verify-run').click();
@@ -216,6 +227,11 @@ async function main() {
       })()`);
       check(immediate.live, "进入实时比对状态");
       check(immediate.label.includes("停止"), "按钮切换为“停止比对”", immediate.label);
+      if (FIXTURE) {
+        await waitFor(cdp, `document.querySelector('#live-stages').textContent.length > 0`);
+        const overflow = await cdp.evaluate(`(() => {const el=document.querySelector('#live-stages');return {scroll:el.scrollWidth,width:el.clientWidth}})()`);
+        check(overflow.width > 0 && overflow.scroll <= overflow.width, "实时阶段文本无溢出", JSON.stringify(overflow));
+      }
       await cdp.screenshot("ui-5-verify-live.png");
 
       const success = await waitFor(
@@ -234,10 +250,78 @@ async function main() {
       check(resetLabel.includes("开始"), "按钮恢复为“开始比对”", resetLabel);
       await cdp.screenshot("ui-5-verify-result.png");
 
+      if (FIXTURE) {
+        for (const engine of ['insightface', 'arcsoft']) {
+          const before = await cdp.evaluate(`fetch('/api/records').then(r=>r.json()).then(x=>x.total)`);
+          await cdp.evaluate(`(() => {
+            const picker=document.querySelector('#verify-engine');
+            picker.value=${JSON.stringify(engine)};
+            picker.dispatchEvent(new Event('change',{bubbles:true}));
+          })()`);
+          check(await cdp.evaluate(`!document.querySelector('#verify-result').classList.contains('success')`), `${engine} 切换清除旧成功`);
+          await cdp.evaluate(`document.querySelector('#verify-run').click()`);
+          const confirmed = await waitFor(cdp, `document.querySelector('#verify-result').classList.contains('success')`, 20000);
+          check(confirmed, `${engine} 三帧确认成功`);
+          const records = await cdp.evaluate(`fetch('/api/records').then(r=>r.json())`);
+          check(records.total === before + 1 && records.items[0].engine === engine && records.items[0].user_id === registered.id,
+                `${engine} 原人员仅写一次对应引擎记录`);
+          const overflow = await cdp.evaluate(`(() => {const el=document.querySelector('.result-body');return {scroll:el.scrollWidth,width:el.clientWidth}})()`);
+          check(overflow.scroll <= overflow.width, `${engine} 结果文本无溢出`, JSON.stringify(overflow));
+          await cdp.screenshot(`ui-dual-${engine}.png`);
+        }
+        const sameUsers = await cdp.evaluate(`fetch('/api/users').then(r=>r.json()).then(x=>x.total)`);
+        check(sameUsers === userCount, "切换引擎不重复创建人员");
+        check(await cdp.evaluate(`document.querySelector('#verify-liveness').disabled && document.querySelector('#verify-liveness').checked`), "页面不能关闭强制活体");
+
+        await cdp.evaluate(`document.querySelector('.tab[data-tab="register"]').click()`);
+        await waitFor(cdp, `document.querySelector('#reg-camera-frame').classList.contains('live')`);
+        await cdp.evaluate(`(() => {
+          const picker=document.querySelector('#register-engine'); picker.value='insightface';
+          picker.dispatchEvent(new Event('change',{bubbles:true}));
+          document.querySelector('[data-face="${registered.id}"][data-face-engine="insightface"]').click();
+        })()`);
+        await waitFor(cdp, `!document.querySelector('[data-face="${registered.id}"]').disabled`);
+        const afterSupplement = await cdp.evaluate(`fetch('/api/users').then(r=>r.json())`);
+        check(afterSupplement.total === sameUsers && afterSupplement.items.find(u=>u.id===registered.id)?.features.length === 2, "原照片重录保留人员和双特征");
+
+        await cdp.evaluate(`fetch('/__fixture/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({engine:'insightface',ready:false})})`);
+        await cdp.evaluate(`document.querySelector('#refresh-health').click()`);
+        await sleep(500);
+        check(await cdp.evaluate(`document.querySelector('#register-engine-status').textContent.includes('不可用')`), "不可用引擎显示明确状态");
+        const partialName = `部分成功${Date.now()}`;
+        await cdp.evaluate(`(() => {
+          document.querySelector('#reg-name').value=${JSON.stringify(partialName)};
+          document.querySelector('#reg-employee').value='PART-'+Date.now();
+          document.querySelector('#reg-capture').click();
+        })()`);
+        await sleep(800);
+        await cdp.evaluate(`document.querySelector('#reg-submit').click()`);
+        const partialReady = await waitFor(cdp, `fetch('/api/users').then(r=>r.json()).then(x=>x.items.some(u=>u.name===${JSON.stringify(partialName)}))`);
+        check(partialReady, "所选引擎不可用时另一引擎仍可注册");
+        const partial = await cdp.evaluate(`fetch('/api/users').then(r=>r.json()).then(x=>x.items.find(u=>u.name===${JSON.stringify(partialName)}))`);
+        check(partial?.features.length === 1 && partial.features[0].engine === 'arcsoft', "部分成功只保存可用模板并待补录");
+        await cdp.evaluate(`fetch('/__fixture/state',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({engine:'insightface',ready:true})})`);
+        await cdp.evaluate(`document.querySelector('#refresh-health').click()`);
+        await sleep(500);
+        if (partial) {
+          await cdp.evaluate(`(() => {
+            const picker=document.querySelector('#register-engine'); picker.value='arcsoft';
+            picker.dispatchEvent(new Event('change',{bubbles:true}));
+          })()`);
+          check(await cdp.evaluate(`(() => {
+            const buttons=document.querySelectorAll('[data-face="${partial.id}"]');
+            return buttons.length===1 && buttons[0].dataset.faceEngine==='insightface' && buttons[0].textContent.includes('补录 InsightFace');
+          })()`), "选择 ArcFace 时仍为缺失的 InsightFace 提供补录按钮");
+          await cdp.evaluate(`document.querySelector('[data-face="${partial.id}"][data-face-engine="insightface"]').click()`);
+          const supplemented = await waitFor(cdp, `fetch('/api/users').then(r=>r.json()).then(x=>x.items.find(u=>u.id===${partial.id})?.features.length===2)`);
+          check(supplemented, "恢复引擎后为部分成功人员补齐另一模板");
+        }
+      }
+
       // 记录页
       await cdp.evaluate(`document.querySelector('.tab[data-tab="records"]').click()`);
       await sleep(1800);
-      const rows = await cdp.evaluate(`document.querySelectorAll('#records-body tr').length`);
+      const rows = await cdp.evaluate(`fetch('/api/records').then(r=>r.json()).then(x=>x.total)`);
       check(rows > rowsBefore, "成功比对生成一条记录", `${rowsBefore} -> ${rows}`);
       const total = await cdp.evaluate(
         `document.querySelector('#stat-total').textContent`

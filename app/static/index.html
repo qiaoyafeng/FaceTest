@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f2f7fd" id="theme-color">
-  <title>ArcFace 人脸比对台</title>
+  <title>人脸比对台</title>
   <script>
     (function () {
       try {
@@ -29,12 +29,12 @@
         </svg>
       </div>
       <div>
-        <h1>ArcFace 人脸比对台</h1>
+        <h1>人脸比对台</h1>
         <p>人脸注册 · 1:1 比对 · 记录留痕</p>
       </div>
     </div>
     <div class="status-group">
-      <span id="sdk-pill" class="pill">SDK 状态检测中…</span>
+      <span id="sdk-pill" class="pill">引擎状态检测中…</span>
       <span id="threshold-pill" class="pill">阈值 --</span>
       <button id="theme-toggle" class="theme-toggle" type="button" title="切换明亮 / 深色主题" aria-label="切换到深色主题">
         <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -46,7 +46,7 @@
         </svg>
         <span id="theme-text">明亮</span>
       </button>
-      <button id="refresh-health" class="icon-btn" type="button" title="刷新 SDK 状态">⟳</button>
+      <button id="refresh-health" class="icon-btn" type="button" title="刷新引擎状态">⟳</button>
     </div>
   </header>
 
@@ -71,9 +71,14 @@
         <div class="card">
           <div class="card-head">
             <h2>人员信息</h2>
-            <p>填写姓名并采集一张清晰正脸照，系统会提取人脸特征入库。</p>
+            <p>一次注册生成当前启用引擎的人脸特征；部分失败可对同一人员补录。</p>
           </div>
 
+          <div class="engine-picker">
+            <label for="register-engine">检测 / 重录引擎</label>
+            <select id="register-engine"><option value="insightface">InsightFace</option></select>
+            <p id="register-engine-status" class="muted">状态检测中…</p>
+          </div>
           <form id="register-form" class="form" autocomplete="off">
             <div class="field">
               <label for="reg-name">姓名 <em>*</em></label>
@@ -129,6 +134,7 @@
             </div>
 
             <button type="submit" class="btn submit" id="reg-submit">注册人员</button>
+            <p id="registration-status" class="form-tip" aria-live="polite"></p>
             <p class="form-tip">人脸特征以二进制形式保存在本地 SQLite，照片保存在 <code>data/faces</code>，不会上传到第三方。</p>
           </form>
         </div>
@@ -136,7 +142,7 @@
         <div class="card">
           <div class="card-head">
             <h2>已注册人员 <span class="count" id="user-count">0</span></h2>
-            <p>点击人员卡片，可直接进入比对页面。</p>
+            <p>点击人员进入比对；补录按钮对应缺失特征；使用已采集照片，未采集时尝试原注册照片；特征齐全时可重录所选引擎。</p>
           </div>
           <input id="user-search" class="search" placeholder="搜索姓名 / 工号 / 部门">
           <div id="user-list" class="user-list"></div>
@@ -151,6 +157,11 @@
           <div class="card-head">
             <h2>1. 选择比对人员</h2>
             <p>从已注册人员中选择本次要比对的对象。</p>
+          </div>
+          <div class="engine-picker">
+            <label for="verify-engine">比对引擎</label>
+            <select id="verify-engine"><option value="insightface">InsightFace</option></select>
+            <p id="verify-engine-status" class="muted">状态检测中…</p>
           </div>
           <input id="compare-search" class="search" placeholder="搜索姓名 / 工号 / 部门">
           <div id="compare-user-list" class="user-list"></div>
@@ -183,7 +194,7 @@
           <div class="camera-actions">
             <button type="button" class="btn" id="verify-open">打开摄像头</button>
             <button type="button" class="btn primary" id="verify-run" disabled>开始比对</button>
-            <label class="switch"><input type="checkbox" id="verify-liveness"> 活体检测</label>
+            <label class="switch"><input type="checkbox" id="verify-liveness" checked disabled> 强制活体检测</label>
           </div>
 
           <div class="live-panel hidden" id="live-panel">
@@ -194,6 +205,7 @@
                 <span class="live-count" id="live-count">自动连续比对</span>
               </div>
               <p id="live-sub">请正对摄像头，系统会自动抓拍并比对。</p>
+              <p id="live-stages" class="muted"></p>
               <div class="live-meter">
                 <div class="track"><div class="fill" id="live-fill"></div></div>
                 <span id="live-score">--</span>
@@ -226,7 +238,7 @@
         <div class="card-head row-head">
           <div>
             <h2>比对记录</h2>
-            <p>记录比对成功的结果；点击快照可查看比对时的抓拍图。</p>
+            <p>最终结果包含质量与活体判定；历史状态为未知，模拟结果不计入真实成功统计。</p>
           </div>
           <div class="tools">
             <div class="segmented" id="record-filter">
@@ -244,7 +256,7 @@
               <tr>
                 <th>时间</th>
                 <th>人员</th>
-                <th>结果</th>
+                <th>最终结果 / 引擎</th>
                 <th>相似度 / 阈值</th>
                 <th>活体 / 属性</th>
                 <th>快照</th>

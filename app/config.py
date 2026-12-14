@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
+import hashlib
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -75,7 +79,7 @@ THRESHOLD = _env_float("ARCFACE_THRESHOLD", default=0.80)
 # 1 = ASF_LIFE_PHOTO（生活照），2 = ASF_ID_PHOTO（证件照）
 COMPARE_MODEL = _env_int("ARCFACE_COMPARE_MODEL", default=1)
 # 是否强制要求活体检测通过才算比对成功
-REQUIRE_LIVENESS = _env_bool("ARCFACE_REQUIRE_LIVENESS", default=False)
+REQUIRE_LIVENESS = _env_bool("ARCFACE_REQUIRE_LIVENESS", default=True)
 # 最小人脸尺寸（相对长边），IMAGE 模式推荐 32
 DETECT_SCALE = _env_int("ARCFACE_DETECT_SCALE", default=32)
 # 单张图片最多检测的人脸数
@@ -95,6 +99,84 @@ PORT = _env_int("ARCFACE_PORT", default=8000)
 COMPARE_MODEL_NAME = {1: "生活照模型", 2: "证件照模型"}.get(COMPARE_MODEL, f"模型 {COMPARE_MODEL}")
 
 MAX_PAYLOAD_CHARS = int(MAX_UPLOAD_MB * 1024 * 1024 * 4 / 3) + 1024
+
+
+class Settings(BaseModel):
+    """服务启动时固定的判定策略；页面选择引擎不修改此对象。"""
+
+    model_config = ConfigDict(frozen=True)
+    engines: tuple[Literal["arcsoft", "insightface"], ...] = ("insightface",)
+    default_engine: Literal["arcsoft", "insightface"] = "insightface"
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    gpu_device_id: int = Field(0, ge=0)
+    allow_cpu_fallback: bool = True
+    require_liveness: bool = True
+    threshold: float = Field(0.80, ge=0, le=1)
+    insightface_threshold: float = Field(0.50, ge=-1, le=1)
+    insightface_liveness_threshold: float = Field(0.80, ge=0, le=1)
+    arcsoft_liveness_threshold: float = Field(0.50, ge=0, le=1)
+    arcsoft_ir_liveness_threshold: float = Field(0.70, ge=0, le=1)
+    compare_model: int = Field(1, ge=1, le=2)
+    model_root: Path = BASE_DIR / "models" / "insightface"
+    model_id: str = "buffalo_l"
+    quality_enabled: bool = True
+    min_face_size: int = Field(80, ge=16)
+    blur_min: float = Field(30, ge=0)
+    brightness_min: float = Field(30, ge=0, le=255)
+    brightness_max: float = Field(225, ge=0, le=255)
+    confirm_frames: int = Field(1, ge=1, le=20)
+    session_ttl: int = Field(30, ge=1, le=300)
+    max_sessions: int = Field(512, ge=1)
+
+    @model_validator(mode="after")
+    def validate_policy(self):
+        if not self.engines:
+            raise ValueError("至少启用一个人脸引擎")
+        if self.default_engine not in self.engines:
+            raise ValueError("默认引擎必须包含在启用引擎中")
+        if not self.require_liveness:
+            raise ValueError("真实比对必须开启 ARCFACE_REQUIRE_LIVENESS")
+        if self.brightness_min >= self.brightness_max:
+            raise ValueError("亮度下限必须小于上限")
+        if self.model_id != "buffalo_l":
+            raise ValueError("第一版仅支持 buffalo_l 模型")
+        return self
+
+    @property
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
+
+    def score_threshold(self, engine: str) -> float:
+        return self.threshold if engine == "arcsoft" else self.insightface_threshold
+
+    @classmethod
+    def from_env(cls):
+        names = {
+            "default_engine": "FACE_DEFAULT_ENGINE", "device": "INSIGHTFACE_DEVICE",
+            "gpu_device_id": "INSIGHTFACE_GPU_DEVICE_ID",
+            "allow_cpu_fallback": "INSIGHTFACE_ALLOW_CPU_FALLBACK",
+            "require_liveness": "ARCFACE_REQUIRE_LIVENESS", "threshold": "ARCFACE_THRESHOLD",
+            "compare_model": "ARCFACE_COMPARE_MODEL",
+            "insightface_threshold": "INSIGHTFACE_THRESHOLD",
+            "insightface_liveness_threshold": "INSIGHTFACE_LIVENESS_THRESHOLD",
+            "arcsoft_liveness_threshold": "ARCFACE_LIVENESS_THRESHOLD",
+            "arcsoft_ir_liveness_threshold": "ARCFACE_IR_LIVENESS_THRESHOLD",
+            "model_root": "INSIGHTFACE_MODEL_ROOT", "model_id": "INSIGHTFACE_MODEL_ID",
+            "quality_enabled": "FACE_QUALITY_ENABLED", "min_face_size": "FACE_MIN_SIZE",
+            "blur_min": "FACE_BLUR_MIN", "brightness_min": "FACE_BRIGHTNESS_MIN",
+            "brightness_max": "FACE_BRIGHTNESS_MAX", "confirm_frames": "FACE_CONFIRM_FRAMES",
+            "session_ttl": "FACE_SESSION_TTL", "max_sessions": "FACE_MAX_SESSIONS",
+        }
+        values = {field: _env(name) for field, name in names.items() if _env(name)}
+        engines = _env("FACE_ENGINES")
+        if engines:
+            values["engines"] = tuple(
+                dict.fromkeys(part.strip().lower() for part in engines.split(",") if part.strip())
+            )
+        return cls(**values)
+
+
+settings = Settings.from_env()
 
 
 def ensure_dirs() -> None:

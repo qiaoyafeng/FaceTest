@@ -20,6 +20,10 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config, db
+from .engines.base import FaceError
+from .engines.registry import Registry
+from .pipeline import Pipeline
+from .sessions import SessionManager
 from .arcface import (
     ArcFaceError,
     EngineNotReady,
@@ -30,6 +34,10 @@ from .arcface import (
     decode_image,
     engine,
 )
+
+registry = Registry()
+pipeline = Pipeline(registry)
+sessions = SessionManager(config.settings.confirm_frames, config.settings.session_ttl, config.settings.max_sessions)
 
 logger = logging.getLogger("arcface")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -53,20 +61,18 @@ LIVENESS_TEXT = {
 async def lifespan(_: FastAPI):
     config.ensure_dirs()
     db.init_db()
-    await run_in_threadpool(engine.start)
-    status = engine.status()
-    logger.info("SDK: %s", status["message"])
-    if status["version"]:
-        logger.info("SDK 版本: %s (%s)", status["version"], status["build_date"])
-    if status["expires_to"]:
-        logger.info("激活有效期至: %s", status["expires_to"])
-    yield
-    await run_in_threadpool(engine.stop)
+    await run_in_threadpool(registry.start)
+    for name, status in registry.status().items():
+        logger.info("引擎 %s: %s", name, status.get("message"))
+    try:
+        yield
+    finally:
+        await run_in_threadpool(registry.stop)
 
 
 app = FastAPI(
-    title="ArcFace 人脸比对台",
-    description="基于虹软 ArcFace 3.0 Windows x64 SDK 的人脸注册 / 比对 / 记录服务",
+    title="人脸比对台",
+    description="基于 InsightFace 2.1 的人脸注册 / 1:1 比对 / 记录服务（可选启用 Windows ArcFace）",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -84,7 +90,15 @@ class RegisterPayload(BaseModel):
 class ComparePayload(BaseModel):
     user_id: int = Field(..., description="选定人员的 ID")
     image: str = Field(..., description="摄像头抓拍图片（Base64 / data URL）")
-    check_liveness: bool | None = Field(None, description="是否进行 RGB 活体检测")
+    check_liveness: bool | None = Field(None, description="兼容旧参数，真实比对始终检测活体")
+    engine: str | None = None
+    session_id: str | None = Field(None, max_length=64)
+    frame_seq: int | None = Field(None, ge=0)
+
+
+class FacePayload(BaseModel):
+    engine: str | None = None
+    image: str | None = None
 
 
 # ------------------------------------------------------------------ 通用工具
@@ -169,6 +183,11 @@ def _safe_remove(base: Path, filename: str | None) -> None:
 
 
 # ------------------------------------------------------------------ 异常处理
+@app.exception_handler(FaceError)
+async def face_exception_handler(_: Request, exc: FaceError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+
 ERROR_STATUS = {
     EngineNotReady: 503,
     NoFaceError: 422,
@@ -230,17 +249,17 @@ def favicon() -> Response:
 # ------------------------------------------------------------------ 接口
 @app.get("/api/health", summary="服务与 SDK 状态")
 def health() -> dict:
-    status = engine.status()
-    stats = db.record_stats()
+    statuses = registry.status()
+    policy = pipeline.policy
+    sdk = statuses.get(policy.default_engine, {})
     return {
-        "ok": True,
-        "sdk": status,
-        "stats": stats,
-        "mock": status["mock"],
-        "threshold": config.THRESHOLD,
-        "compare_model": config.COMPARE_MODEL,
-        "compare_model_name": config.COMPARE_MODEL_NAME,
-        "require_liveness": config.REQUIRE_LIVENESS,
+        "ok": True, "sdk": sdk, "engines": statuses,
+        "stats": db.record_stats(), "mock": sdk.get("mock", False),
+        "default_engine": policy.default_engine, "threshold": policy.score_threshold(policy.default_engine),
+        "thresholds": {n: policy.score_threshold(n) for n in statuses},
+        "compare_model": policy.compare_model, "compare_model_name": config.COMPARE_MODEL_NAME,
+        "require_liveness": True, "confirm_frames": policy.confirm_frames,
+        "config_fingerprint": policy.fingerprint,
     }
 
 
@@ -267,9 +286,11 @@ def register(payload: RegisterPayload) -> dict:
     note = _clean(payload.note, 200)
 
     data = decode_image_payload(payload.image)
-    result = engine.enroll(data)
+    results, states = pipeline.enroll_all(data)
+    if not results:
+        raise HTTPException(status_code=422, detail={"code": "enrollment_failed", "message": "已启用的人脸引擎均未完成注册，请检查质量和引擎状态", "engines": states})
     bgr, _, _ = decode_image(data)
-    photo = _save_face_crop(bgr, result.box)
+    photo = _save_face_crop(bgr, next(iter(results.values())).box)
 
     try:
         user_id = db.create_user(
@@ -277,8 +298,7 @@ def register(payload: RegisterPayload) -> dict:
             employee_no=employee_no,
             department=department,
             note=note,
-            feature=result.feature,
-            sdk_version=result.sdk_version,
+            templates=[value.template for value in results.values()],
             photo=photo,
         )
     except Exception as exc:  # sqlite3.IntegrityError 等
@@ -290,7 +310,7 @@ def register(payload: RegisterPayload) -> dict:
             ) from exc
         raise
 
-    logger.info("注册人员 #%s %s（特征 %s 字节）", user_id, name, len(result.feature))
+    logger.info("注册人员 #%s 引擎=%s", user_id, list(results))
     return {
         "id": user_id,
         "name": name,
@@ -298,9 +318,32 @@ def register(payload: RegisterPayload) -> dict:
         "department": department,
         "note": note,
         "photo_url": f"/media/faces/{photo}",
-        "feature_size": len(result.feature),
+        "feature_size": sum(len(value.template.feature) for value in results.values()),
+        "engines": states,
+        "features": db.feature_states(user_id),
         "created_at": db.now_text(),
     }
+
+
+@app.post("/api/users/{user_id}/faces", summary="为已有人员补录选定引擎")
+def supplement_face(user_id: int, payload: FacePayload) -> dict:
+    user = db.get_user(user_id)
+    if user is None:
+        raise FaceError("人员不存在", "not_found", 404)
+    name = payload.engine or pipeline.policy.default_engine
+    if payload.image:
+        data = decode_image_payload(payload.image)
+    else:
+        photo = user.get("photo")
+        if not photo:
+            raise FaceError("没有原注册照片，请重新采集", "feature_missing")
+        path = config.FACES_DIR / Path(photo).name
+        if not path.is_file():
+            raise FaceError("原注册照片不存在，请重新采集", "feature_missing")
+        data = path.read_bytes()
+    result = pipeline.enroll(name, data)
+    db.save_template(user_id, result.template)
+    return {"id": user_id, "engine": name, "ready": True, "features": db.feature_states(user_id)}
 
 
 @app.delete("/api/users/{user_id}", summary="删除人员")
@@ -317,8 +360,10 @@ def remove_user(user_id: int) -> dict:
 @app.post("/api/detect", summary="人脸检测（用于摄像头实时框选）")
 def detect(payload: dict) -> dict:
     data = decode_image_payload(str(payload.get("image") or ""))
-    boxes, width, height = engine.detect(data)
+    name = payload.get("engine") or pipeline.policy.default_engine
+    boxes, width, height = registry.get(name).detect(data)
     return {
+        "engine": name,
         "faces": [box.as_dict() for box in boxes],
         "width": width,
         "height": height,
@@ -334,63 +379,43 @@ def compare(payload: ComparePayload, request: Request) -> dict:
         )
 
     data = decode_image_payload(payload.image)
-    # 配置要求活体时必须检测；否则按请求参数决定（仅用于展示活体/年龄/性别）
-    check_liveness = bool(config.REQUIRE_LIVENESS or payload.check_liveness)
-    result = engine.verify(data, bytes(user["feature"]), check_liveness=check_liveness)
+    name = payload.engine or pipeline.policy.default_engine
+    registry.get(name)
+    template = db.get_template(user["id"], name, registry.status()[name])
+    result = pipeline.verify(name, data, template)
+    result["record_id"] = _persist_result(user, data, request, result)
+    return result
 
-    threshold = config.THRESHOLD
-    matched = result.similarity >= threshold
-    liveness_ok = True if not config.REQUIRE_LIVENESS else result.liveness == 1
-    success = bool(matched and liveness_ok)
 
-    snapshot = _save_snapshot(decode_image(data)[0])
-    created_at = db.now_text()
-    record_id = db.add_record(
-        user_id=user["id"],
-        user_name=user["name"],
-        matched=matched,
-        confidence=result.similarity,
-        threshold=threshold,
-        liveness=result.liveness,
-        age=result.age,
-        gender=result.gender,
-        faces_detected=result.faces,
-        snapshot=snapshot,
-        client_ip=request.client.host if request.client else None,
-        mode="mock" if engine.mock else "real",
-    )
-
-    logger.info(
-        "比对 #%s 用户=%s 相似度=%.4f 阈值=%.2f 结果=%s",
-        record_id,
-        user["name"],
-        result.similarity,
-        threshold,
-        "成功" if success else "失败",
-    )
-
-    return {
-        "record_id": record_id,
-        "user": {
-            "id": user["id"],
-            "name": user["name"],
-            "employee_no": user["employee_no"],
-            "department": user["department"],
-            "photo_url": f"/media/faces/{user['photo']}" if user["photo"] else None,
-        },
-        "matched": matched,
-        "success": success,
-        "similarity": round(result.similarity, 4),
-        "threshold": threshold,
-        "liveness": result.liveness,
-        "liveness_text": LIVENESS_TEXT.get(result.liveness) if result.liveness is not None else None,
-        "age": result.age,
-        "gender": result.gender,
-        "faces": result.faces,
-        "mode": "mock" if engine.mock else "real",
-        "snapshot_url": f"/media/snapshots/{snapshot}",
-        "created_at": created_at,
-    }
+def _persist_result(user, data, request, result):
+    snapshot = None
+    try:
+        snapshot = _save_snapshot(decode_image(data)[0])
+    except ImageDecodeError:
+        pass
+    try:
+        record_id = db.add_record(
+            user_id=user["id"], user_name=user["name"], matched=result["matched"],
+            confidence=result["similarity"], threshold=result["threshold"], liveness=result["liveness"],
+            age=result["age"], gender=result["gender"], faces_detected=result["faces"], snapshot=snapshot,
+            client_ip=request.client.host if request.client else None, mode=result["mode"],
+            success=result["success"], engine=result["engine"], model_id=result["model_id"],
+            model_fingerprint=result["model_fingerprint"], reason=result["reason"],
+            config_fingerprint=result["config_fingerprint"], stages=result["stages"],
+            metrics={
+                **result["metrics"], "quality_thresholds": result["quality_thresholds"],
+                "liveness_threshold": result["liveness_threshold"], "devices": result["devices"],
+                "fallback_reasons": result["fallback_reasons"],
+            },
+            session_id=result.get("session_id"), elapsed_ms=result["elapsed_ms"],
+        )
+    except Exception:
+        _safe_remove(config.SNAPSHOTS_DIR, snapshot)
+        raise
+    result.update(user={k: user[k] for k in ("id", "name", "employee_no", "department")},
+                  snapshot_url=f"/media/snapshots/{snapshot}" if snapshot else None, created_at=db.now_text())
+    result["user"]["photo_url"] = f"/media/faces/{user['photo']}" if user["photo"] else None
+    return record_id
 
 
 @app.post("/api/compare/live", summary="实时比对（连续帧，成功才写记录）")
@@ -403,117 +428,14 @@ def compare_live(payload: ComparePayload, request: Request) -> dict:
         )
 
     data = decode_image_payload(payload.image)
-    check_liveness = bool(config.REQUIRE_LIVENESS or payload.check_liveness)
-    threshold = config.THRESHOLD
-    mode = "mock" if engine.mock else "real"
-
-    try:
-        result = engine.verify(data, bytes(user["feature"]), check_liveness=check_liveness)
-    except NoFaceError:
-        return {
-            "status": "no_face",
-            "success": False,
-            "matched": False,
-            "similarity": 0.0,
-            "threshold": threshold,
-            "faces": 0,
-            "liveness": None,
-            "liveness_text": None,
-            "age": None,
-            "gender": None,
-            "box": None,
-            "width": None,
-            "height": None,
-            "mode": mode,
-            "message": "未检测到人脸，请正对摄像头",
-        }
-
-    base = {
-        "matched": False,
-        "similarity": round(result.similarity, 4),
-        "threshold": threshold,
-        "faces": result.faces,
-        "liveness": result.liveness,
-        "liveness_text": LIVENESS_TEXT.get(result.liveness)
-        if result.liveness is not None
-        else None,
-        "age": result.age,
-        "gender": result.gender,
-        "box": result.box.as_dict(),
-        "width": result.width,
-        "height": result.height,
-        "mode": mode,
-    }
-
-    if result.faces > 1:
-        return {
-            **base,
-            "status": "multi_face",
-            "success": False,
-            "message": f"检测到 {result.faces} 张人脸，请确保画面中只有一人",
-        }
-
-    matched = result.similarity >= threshold
-    liveness_ok = True if not config.REQUIRE_LIVENESS else result.liveness == 1
-    if not matched or not liveness_ok:
-        if not matched:
-            status = "low_similarity"
-            message = (
-                f"相似度 {result.similarity:.2f} 低于阈值 {threshold:.2f}，"
-                "请调整角度或光线，系统会自动继续比对"
-            )
-        else:
-            status = "liveness_failed"
-            message = "活体检测未通过，请使用真人实时拍摄"
-        return {
-            **base,
-            "status": status,
-            "success": False,
-            "matched": matched,
-            "message": message,
-        }
-
-    snapshot = _save_snapshot(decode_image(data)[0])
-    created_at = db.now_text()
-    record_id = db.add_record(
-        user_id=user["id"],
-        user_name=user["name"],
-        matched=True,
-        confidence=result.similarity,
-        threshold=threshold,
-        liveness=result.liveness,
-        age=result.age,
-        gender=result.gender,
-        faces_detected=result.faces,
-        snapshot=snapshot,
-        client_ip=request.client.host if request.client else None,
-        mode=mode,
-    )
-    logger.info(
-        "实时比对成功 #%s 用户=%s 相似度=%.4f 阈值=%.2f",
-        record_id,
-        user["name"],
-        result.similarity,
-        threshold,
-    )
-
-    return {
-        **base,
-        "status": "success",
-        "success": True,
-        "matched": True,
-        "record_id": record_id,
-        "user": {
-            "id": user["id"],
-            "name": user["name"],
-            "employee_no": user["employee_no"],
-            "department": user["department"],
-            "photo_url": f"/media/faces/{user['photo']}" if user["photo"] else None,
-        },
-        "snapshot_url": f"/media/snapshots/{snapshot}",
-        "created_at": created_at,
-        "message": "比对成功",
-    }
+    name = payload.engine or pipeline.policy.default_engine
+    registry.get(name)
+    status = registry.status()[name]
+    template = db.get_template(user["id"], name, status)
+    binding = (user["id"], name, status["model_id"], status["model_fingerprint"], status.get("mode", "real"), pipeline.policy.fingerprint)
+    return sessions.process(payload.session_id, binding, payload.frame_seq, data,
+                            lambda: pipeline.verify(name, data, template),
+                            lambda result: _persist_result(user, data, request, result))
 
 
 @app.get("/api/records", summary="比对记录")
@@ -532,7 +454,7 @@ def export_records(limit: int = Query(2000, ge=1, le=5000)) -> Response:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(
-        ["记录号", "时间", "姓名", "结果", "相似度", "阈值", "活体", "年龄", "性别", "人脸数", "模式"]
+        ["记录号", "时间", "姓名", "最终结果", "相似度", "阈值", "活体", "年龄", "性别", "人脸数", "模式", "引擎", "模型", "原因", "配置", "阶段"]
     )
     for row in rows:
         writer.writerow(
@@ -540,7 +462,7 @@ def export_records(limit: int = Query(2000, ge=1, le=5000)) -> Response:
                 row["id"],
                 row["created_at"],
                 row["user_name"] or "",
-                "成功" if row["matched"] else "失败",
+                "未知（历史记录）" if row["success"] is None else "模拟成功" if row["success"] and row["mode"] == "mock" else "成功" if row["success"] else "失败",
                 f"{row['confidence']:.4f}",
                 f"{row['threshold']:.2f}",
                 LIVENESS_TEXT.get(row["liveness"], "") if row["liveness"] is not None else "",
@@ -548,11 +470,12 @@ def export_records(limit: int = Query(2000, ge=1, le=5000)) -> Response:
                 row["gender"] or "",
                 row["faces_detected"] if row["faces_detected"] is not None else "",
                 "模拟" if row["mode"] == "mock" else "真实",
+                row["engine"], row["model_id"], row["reason"], row["config_fingerprint"], str(row["stages"]),
             ]
         )
     content = "\ufeff" + buffer.getvalue()
     return Response(
         content=content.encode("utf-8"),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="arcface_records.csv"'},
+        headers={"Content-Disposition": 'attachment; filename="face_records.csv"'},
     )

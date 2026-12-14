@@ -1,5 +1,5 @@
 /* ============================================================
-   ArcFace 人脸比对台 — 前端逻辑
+   人脸比对台 — 前端逻辑
    ============================================================ */
 
 (() => {
@@ -27,6 +27,10 @@
     busy: false,
     scanning: false,
     scanToken: 0,
+    engines: { register: "", verify: "" },
+    generation: { register: 0, verify: 0 },
+    sessionId: null,
+    frameSeq: 0,
     liveAttempts: 0,
     cameras: {},
   };
@@ -80,7 +84,56 @@
       "'": "&#39;",
     }[ch]));
 
-  const pct = (value) => `${(Number(value) * 100).toFixed(1)}%`;
+  const pct = (value) => Number(value).toFixed(4);
+  const engineLabel = (name) => name === "insightface" ? "InsightFace" : name === "arcsoft" ? "ArcFace" : name;
+  const recordEngineLabel = (name) => (state.health?.engines || {})[name] ? engineLabel(name) : "历史引擎";
+  const selectedStatus = (tab = "verify") => (state.health?.engines || {})[state.engines[tab]] || {};
+  const hasFeature = (user, engine) => (user.features || []).some((f) => {
+    const status = state.health?.engines?.[engine] || {};
+    return f.engine === engine && f.model_id === status.model_id && f.model_fingerprint === status.model_fingerprint && f.mode === (status.mode || "real");
+  });
+
+  function applyEngineOptions(health) {
+    const names = Object.keys(health?.engines || {});
+    const single = names.length < 2;
+    for (const tab of ["register", "verify"]) {
+      const select = $(`#${tab}-engine`);
+      if (select) {
+        select.innerHTML = names.map((name) => `<option value="${esc(name)}">${esc(engineLabel(name))}</option>`).join("");
+        select.hidden = single;
+      }
+      const label = document.querySelector(`label[for="${tab}-engine"]`);
+      if (label) label.hidden = single;
+      const fallback = names.includes(health?.default_engine) ? health.default_engine : names[0];
+      state.engines[tab] = names.includes(state.engines[tab]) ? state.engines[tab] : (fallback || "");
+    }
+  }
+
+  function switchEngine(tab, name) {
+    if (tab === "verify") stopLiveCompare("engine");
+    state.engines[tab] = name;
+    state.generation[tab] += 1;
+    if (tab === "verify") {
+      state.scanToken += 1;
+      state.sessionId = null;
+      state.frameSeq = 0;
+      resetVerifyResult();
+    }
+    const cam = state.cameras[tab];
+    if (cam) {
+      cam.setFaces([], 0, 0);
+      cam.failures = 0;
+      if (cam.active) cam.startLoop();
+    }
+    renderHealth(state.health || {});
+    renderUserLists();
+  }
+
+  function bindEngines() {
+    for (const tab of ["register", "verify"]) {
+      $(`#${tab}-engine`).addEventListener("change", (event) => switchEngine(tab, event.target.value));
+    }
+  }
 
   function toast(message, type = "info") {
     const container = $("#toasts");
@@ -148,6 +201,8 @@
       this.empty = $(empty);
       this.hint = $(hint);
       this.onFaces = onFaces || (() => {});
+      this.tab = video === "#reg-video" ? "register" : "verify";
+      this.detectToken = 0;
       this.stream = null;
       this.timer = null;
       this.failures = 0;
@@ -254,6 +309,7 @@
     }
 
     stopLoop() {
+      this.detectToken += 1;
       if (this.timer) {
         clearInterval(this.timer);
         this.timer = null;
@@ -262,16 +318,20 @@
 
     async detectOnce() {
       if (!this.active || state.busy) return;
-      if (!state.health || !state.health.sdk || !state.health.sdk.ready) {
-        this.setHint("SDK 未就绪，暂无法进行实时人脸检测");
+      if (!selectedStatus(this.tab).ready) {
+        this.setHint(selectedStatus(this.tab).message || "当前引擎未就绪，暂无法检测");
         return;
       }
       const image = this.capture(560, 0.6);
+      const engine = state.engines[this.tab];
+      const generation = state.generation[this.tab];
+      const token = this.detectToken;
       try {
         const result = await api("/api/detect", {
           method: "POST",
-          body: JSON.stringify({ image }),
+          body: JSON.stringify({ image, engine }),
         });
+        if (!this.active || token !== this.detectToken || generation !== state.generation[this.tab]) return;
         this.failures = 0;
         this.lastFaces = result.faces || [];
         this.lastWidth = result.width;
@@ -279,6 +339,7 @@
         this.redraw();
         this.onFaces(this.lastFaces.length, this.lastFaces);
       } catch (error) {
+        if (!this.active || token !== this.detectToken || generation !== state.generation[this.tab]) return;
         this.failures += 1;
         if (this.failures >= 3) {
           this.stopLoop();
@@ -377,44 +438,50 @@
   }
 
   function renderHealth(health) {
-    const sdk = health.sdk || {};
+    const sdk = selectedStatus();
     const pill = $("#sdk-pill");
+    for (const tab of ["register", "verify"]) {
+      const name = state.engines[tab];
+      const status = selectedStatus(tab);
+      const tasks = Object.entries(status.tasks || {}).map(([task, info]) => `${task}: ${info.device}`).join(" · ");
+      const reasons = Object.values(status.fallback_reasons || {}).join("；");
+      $(`#${tab}-engine`).value = name;
+      $(`#${tab}-engine-status`).textContent = `${engineLabel(name)} ${status.ready ? "已就绪" : "不可用"} · ${status.model_id || "—"} · ${tasks} · 活体${status.liveness_supported ? "可用" : "不可用"}${status.mock ? "（模拟）" : ""}${reasons ? " · 回退：" + reasons : ""}${!status.ready ? " · " + (status.message || "未就绪") : ""}`;
+    }
 
     if (sdk.mock) {
       pill.className = "pill mock";
-      pill.textContent = "模拟模式（未加载真实 SDK）";
+      pill.textContent = "模拟模式";
     } else if (sdk.ready) {
       pill.className = "pill ok";
-      pill.textContent = `SDK 已就绪${sdk.version ? " · " + sdk.version : ""}`;
-    } else if (!sdk.activated) {
-      pill.className = "pill bad";
-      pill.textContent = "SDK 未激活";
+      pill.textContent = `${engineLabel(state.engines.verify)} 已就绪${sdk.version ? " · " + sdk.version : ""}`;
     } else {
       pill.className = "pill bad";
-      pill.textContent = "SDK 未就绪";
+      pill.textContent = "引擎未就绪";
     }
 
-    const model = health.compare_model_name || "";
-    $("#threshold-pill").textContent = `阈值 ${Number(health.threshold).toFixed(2)}${model ? " · " + model : ""}`;
+    const threshold = health.thresholds?.[state.engines.verify] ?? health.threshold ?? 0;
+    $("#threshold-pill").textContent = `阈值 ${Number(threshold).toFixed(2)} · 强制活体 · 连续 ${health.confirm_frames || 1} 帧`;
 
     if (sdk.mock) {
       showBanner(
         "warn",
         "当前为模拟模式",
-        "未加载真实的人脸 SDK，人脸检测、特征提取与比对均为模拟结果，仅用于界面联调。关闭 ARCFACE_MOCK 并配置 APPID / SDKKEY 后即为真实算法。"
+        "当前引擎返回的检测、特征与比对结果均为模拟结果，仅用于界面联调。"
       );
     } else if (!sdk.ready) {
       const expiry = sdk.expires_to ? `（激活有效期至 ${sdk.expires_to}）` : "";
       showBanner(
         "error",
         "人脸引擎未就绪",
-        `${sdk.message || "未知原因"}${expiry} 配置与激活步骤见 README.md 第 4 节。`
+        `${sdk.message || "未知原因"}${expiry} 配置与模型准备步骤见 README.md 第 4 节。`
       );
     } else {
       hideBanner();
     }
 
-    $("#verify-liveness").checked = Boolean(health.require_liveness);
+    $("#verify-liveness").checked = true;
+    $("#verify-liveness").disabled = true;
     updateStats(health.stats);
     updateVerifyTarget();
   }
@@ -431,6 +498,7 @@
     try {
       const health = await api("/api/health");
       state.health = health;
+      applyEngineOptions(health);
       renderHealth(health);
     } catch (error) {
       $("#sdk-pill").className = "pill bad";
@@ -479,15 +547,22 @@
     } else {
       registerList.innerHTML = registerItems
         .map(
-          (user) => `
+          (user) => {
+            const engineNames = Object.keys(state.health?.engines || {});
+            const missingEngines = engineNames.filter((engine) => !hasFeature(user, engine));
+            const faceEngines = missingEngines.length ? missingEngines : [state.engines.register];
+            return `
           <div class="user-row" data-user-id="${user.id}">
             ${avatarHtml(user)}
             <div class="user-main">
               <div class="user-name">${esc(user.name)}${user.note ? `<span class="mini-tag">${esc(user.note)}</span>` : ""}</div>
               <div class="user-meta">${esc(userMeta(user))}</div>
+              ${engineNames.length ? `<div class="user-meta">${engineNames.map((n) => `${engineLabel(n)}：${hasFeature(user, n) ? "就绪" : "待补录"}`).join(" · ")}</div>` : ""}
+              ${engineNames.length ? faceEngines.map((engine) => `<button type="button" class="link" data-face="${user.id}" data-face-engine="${engine}">${missingEngines.length ? "补录" : "重录"} ${engineLabel(engine)}（采集 / 原照）</button>`).join(" ") : ""}
             </div>
             <button type="button" class="icon-del" data-delete="${user.id}" title="删除该人员">✕</button>
-          </div>`
+          </div>`;
+          }
         )
         .join("");
     }
@@ -508,6 +583,7 @@
             <div class="user-main">
               <div class="user-name">${esc(user.name)}${state.selectedUserId === user.id ? '<span class="mini-tag">比对对象</span>' : ""}</div>
               <div class="user-meta">${esc(userMeta(user))}</div>
+              <div class="user-meta">${hasFeature(user, state.engines.verify) ? "当前引擎特征就绪" : "当前引擎待补录"}</div>
             </div>
             <span class="muted">${esc((user.employee_no || "").slice(0, 12))}</span>
           </div>`
@@ -520,7 +596,7 @@
 
   function updateVerifyTarget() {
     const user = state.users.find((item) => item.id === state.selectedUserId);
-    const ready = Boolean(state.health && state.health.sdk && state.health.sdk.ready);
+    const ready = Boolean(selectedStatus().ready);
     $("#verify-target").textContent = user ? `比对对象：${user.name}` : "未选择人员";
     $("#verify-run").disabled = !user || !ready || state.busy;
   }
@@ -591,8 +667,8 @@
       toast("请先拍照采集或上传一张人脸照片", "warn");
       return;
     }
-    if (!state.health || !state.health.sdk || !state.health.sdk.ready) {
-      toast((state.health && state.health.sdk && state.health.sdk.message) || "人脸引擎未就绪", "error");
+    if (!Object.values(state.health?.engines || {}).some((s) => s.ready)) {
+      toast("人脸引擎未就绪，请检查运行状态", "error");
       return;
     }
 
@@ -609,7 +685,9 @@
           image: state.registerImage,
         }),
       });
-      toast(`注册成功：${result.name}`, "success");
+      const summary = Object.entries(result.engines || {}).map(([n, s]) => `${engineLabel(n)} ${s.ready ? "就绪" : "待补录：" + s.message}`).join("；");
+      toast(`注册成功：${result.name}；${summary}`, "success");
+      $("#registration-status").textContent = summary;
       resetRegisterForm();
       await loadUsers();
       await loadHealth();
@@ -618,6 +696,20 @@
     } finally {
       setBusy(button, false);
       updateVerifyTarget();
+    }
+  }
+
+  async function supplementUser(userId, button) {
+    const engine = button.dataset.faceEngine;
+    setBusy(button, true, "补录中…");
+    try {
+      await api(`/api/users/${userId}/faces`, {method: "POST", body: JSON.stringify({engine, image: state.registerImage})});
+      toast(`${engineLabel(engine)} 补录成功，人员未重复创建`, "success");
+      await loadUsers();
+    } catch (error) {
+      toast(`补录失败：${error.message}；原有特征保持不变`, "error");
+    } finally {
+      setBusy(button, false);
     }
   }
 
@@ -633,6 +725,7 @@
         <p>选择人员并开启摄像头后，点击“开始比对”进入实时比对。</p>
       </div>`;
     $("#live-panel").classList.add("hidden");
+    $("#live-stages").textContent = "";
   }
 
   function renderStopped(title, message) {
@@ -676,6 +769,11 @@
   }
 
   function updateLivePanel(result) {
+    $("#live-stages").textContent = `${Object.entries(result.stages || {}).map(([k, v]) => `${k}: ${v}`).join(" · ")} · 质量 ${JSON.stringify(result.metrics || {})} / 阈值 ${JSON.stringify(result.quality_thresholds || {})} · 活体 ${result.liveness_score ?? result.liveness ?? "—"} / 阈值 ${result.liveness_threshold ?? "—"} · ${result.elapsed_ms || 0} ms`;
+    if (state.health?.engines?.[result.engine]) {
+      Object.assign(state.health.engines[result.engine], {tasks: result.devices, fallback_reasons: result.fallback_reasons});
+      renderHealth(state.health);
+    }
     if (result.status === "no_face") {
       setLivePanel("no-face", "未检测到人脸", "请正对摄像头并靠近一些，系统会自动继续检测。", null);
       state.cameras.verify.setHint("未检测到人脸");
@@ -706,11 +804,13 @@
       state.cameras.verify.setHint("未匹配，请调整后继续");
       return;
     }
-    setLivePanel("", "正在扫描比对…", "请正对摄像头，保持光线充足。", result.similarity);
+    const stages = Object.entries(result.stages || {}).map(([k, v]) => `${k}: ${v}`).join(" · ");
+    setLivePanel(result.status === "confirming" ? "" : "fail", result.message || "正在扫描比对…", `${stages} · ${result.elapsed_ms || 0} ms`, result.similarity);
+    $("#live-count").textContent = `连续确认 ${result.confirm_count || 0}/${result.confirm_frames || 1} · 第 ${state.liveAttempts} 帧`;
   }
 
   function isEngineReady() {
-    return Boolean(state.health && state.health.sdk && state.health.sdk.ready);
+    return Boolean(selectedStatus().ready);
   }
 
   async function startLiveCompare() {
@@ -721,11 +821,12 @@
       return;
     }
     if (!isEngineReady()) {
-      toast((state.health && state.health.sdk && state.health.sdk.message) || "人脸引擎未就绪", "error");
+      toast(selectedStatus().message || "当前引擎未就绪", "error");
       return;
     }
 
     const cam = state.cameras.verify;
+    const generation = state.generation.verify;
     if (!cam.active) {
       const opened = await cam.open();
       if (!opened) {
@@ -735,13 +836,16 @@
       await sleep(350);
     }
 
+    if (generation !== state.generation.verify || user.id !== state.selectedUserId || state.scanning) return;
     cam.stopLoop();
     cam.frame.classList.add("scanning");
     state.scanning = true;
     state.scanToken += 1;
     state.liveAttempts = 0;
     const token = state.scanToken;
-    const checkLiveness = $("#verify-liveness").checked;
+    const engine = state.engines.verify;
+    state.sessionId = null;
+    state.frameSeq = 0;
 
     $("#verify-liveness").disabled = true;
     $("#verify-result").classList.add("hidden");
@@ -759,7 +863,10 @@
           body: JSON.stringify({
             user_id: user.id,
             image,
-            check_liveness: checkLiveness,
+            check_liveness: true,
+            engine,
+            session_id: state.sessionId,
+            frame_seq: ++state.frameSeq,
           }),
         });
       } catch (error) {
@@ -775,15 +882,16 @@
         continue;
       }
 
+      if (!state.scanning || state.scanToken !== token || generation !== state.generation.verify) return;
+      state.sessionId = result.session_id;
       if (result.success) {
-        if (state.scanning && state.scanToken === token) {
-          await finishLiveSuccess(result);
-        } else {
-          await loadRecords(); // 结果已入库，刷新记录即可
-        }
+        await finishLiveSuccess(result);
         return;
       }
-      if (!state.scanning || state.scanToken !== token) return;
+      if (["feature_missing", "feature_mismatch", "engine_error", "engine_unavailable", "liveness_unsupported"].includes(result.reason)) {
+        stopLiveCompare("error", result.message);
+        return;
+      }
 
       state.liveAttempts += 1;
       if (result.box && result.width) {
@@ -799,6 +907,7 @@
   async function finishLiveSuccess(result) {
     state.scanning = false;
     state.scanToken += 1;
+    state.sessionId = null;
     const cam = state.cameras.verify;
 
     cam.frame.classList.remove("scanning");
@@ -806,7 +915,7 @@
     cam.setHint("比对成功");
     $("#live-panel").classList.add("hidden");
     $("#verify-result").classList.remove("hidden");
-    $("#verify-liveness").disabled = false;
+    $("#verify-liveness").disabled = true;
     setScanButton(false);
     renderCompareResult(result);
     toast(`比对成功：${result.user.name}`, "success");
@@ -820,13 +929,14 @@
 
     state.scanning = false;
     state.scanToken += 1;
+    state.sessionId = null;
     const cam = state.cameras.verify;
 
     cam.frame.classList.remove("scanning");
     cam.setFaces([], 0, 0);
     $("#live-panel").classList.add("hidden");
     $("#verify-result").classList.remove("hidden");
-    $("#verify-liveness").disabled = false;
+    $("#verify-liveness").disabled = true;
     setScanButton(false);
 
     if (reason === "user") {
@@ -863,10 +973,10 @@
     card.innerHTML = `
       <div class="result-icon">${success ? "✓" : "✕"}</div>
       <div class="result-body">
-        <h3>${title} · ${esc(result.user.name)}</h3>
+        <h3>${title} · ${esc(result.user.name)} · ${engineLabel(result.engine)}</h3>
         <p>${esc(result.created_at)}　记录号 #${result.record_id}${result.mode === "mock" ? "（模拟模式）" : ""}</p>
         <div class="confidence">
-          <div class="track"><div class="fill" style="width:${Math.min(100, confidence * 100).toFixed(1)}%"></div></div>
+          <div class="track"><div class="fill" style="width:${Math.min(100, Math.max(0, confidence * 100)).toFixed(1)}%"></div></div>
           <span class="value">${pct(confidence)}</span>
         </div>
         <div class="result-detail">
@@ -875,6 +985,8 @@
           <div class="result-metric"><span>属性</span><strong>${esc(attributes)}</strong></div>
           <div class="result-metric"><span>画面人脸数</span><strong>${result.faces ?? "—"}</strong></div>
         </div>
+        <p>${esc(result.message)} · ${result.elapsed_ms || 0} ms · ${esc(JSON.stringify(result.stages || {}))}</p>
+        <p>质量：${esc(JSON.stringify(result.metrics || {}))} · 活体分数：${result.liveness_score ?? "—"}</p>
         ${result.snapshot_url ? `<button type="button" class="snapshot-link" data-full="${esc(result.snapshot_url)}">查看比对抓拍图 →</button>` : ""}
       </div>`;
   }
@@ -913,12 +1025,13 @@
               </div>
             </td>
             <td>
-              <span class="badge ${record.matched ? "success" : "fail"}">${record.matched ? "成功" : "失败"}</span>
+              <span class="badge ${record.success ? "success" : "fail"}">${record.success == null ? "未知（历史）" : record.success ? "成功" : "失败"}</span>
+                            <div class="muted">${esc(recordEngineLabel(record.engine))} · ${esc(record.reason || "")}</div>
               ${record.mode === "mock" ? '<span class="badge mock">模拟</span>' : ""}
             </td>
             <td>
               <div class="score">
-                <div class="track"><div class="fill ${record.matched ? "ok" : "no"}" style="width:${Math.min(100, confidence * 100).toFixed(1)}%"></div></div>
+                <div class="track"><div class="fill ${record.matched ? "ok" : "no"}" style="width:${Math.min(100, Math.max(0, confidence * 100)).toFixed(1)}%"></div></div>
                 <span>${pct(confidence)}</span>
               </div>
               <div class="muted">阈值 ${Number(record.threshold || 0).toFixed(2)}</div>
@@ -974,7 +1087,7 @@
         if (!state.cameras.verify.active) return;
         if (count === 0) $("#verify-hint").textContent = "未检测到人脸，请正对镜头";
         else if (count === 1) $("#verify-hint").textContent = "已检测到人脸，可以点击“开始比对”";
-        else $("#verify-hint").textContent = `检测到 ${count} 张人脸，将取最大人脸进行比对`;
+        else $("#verify-hint").textContent = `检测到 ${count} 张人脸，比对要求画面中只有一人`;
       },
     });
   }
@@ -1051,6 +1164,12 @@
     $("#user-search").addEventListener("input", renderUserLists);
 
     $("#user-list").addEventListener("click", (event) => {
+      const faceButton = event.target.closest("[data-face]");
+      if (faceButton) {
+        event.stopPropagation();
+        supplementUser(Number(faceButton.dataset.face), faceButton);
+        return;
+      }
       const deleteButton = event.target.closest("[data-delete]");
       if (deleteButton) {
         event.stopPropagation();
@@ -1127,6 +1246,7 @@
   async function init() {
     bindTheme();
     setupCameras();
+    bindEngines();
     bindTabs();
     bindRegister();
     bindVerify();
@@ -1135,7 +1255,7 @@
 
     $("#refresh-health").addEventListener("click", async () => {
       await loadHealth();
-      toast("SDK 状态已刷新", "info");
+      toast("引擎状态已刷新", "info");
     });
 
     await loadHealth();
