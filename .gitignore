@@ -1,0 +1,10 @@
+.venv/
+.tmp/
+__pycache__/
+*.pyc
+data/
+.env
+asf_install.dat
+ArcFace64.dat
+fr_sdk_*.dat
+*.log

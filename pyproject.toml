@@ -1,0 +1,16 @@
+[project]
+name = "arcface-console"
+version = "1.0.0"
+description = "ArcFace 人脸注册与 1:1 比对台（FastAPI + 虹软 ArcFace 3.0 Windows x64）"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pillow>=11",
+    "numpy>=2.0",
+]
+
+[tool.uv]
+# 本项目是应用而不是可安装的库，uv 只管理依赖，不构建/安装项目本身
+package = false
