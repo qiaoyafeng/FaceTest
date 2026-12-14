@@ -2,8 +2,8 @@
 # 依赖与版本由 uv.lock 锁定；模型与数据通过 volume 挂载，不打包进镜像。
 FROM python:3.14-slim
 
-# 使用官方 uv 镜像提供 uv/uvx
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+# 通过阿里云 PyPI 源安装 uv/uvx（不从 ghcr.io 拉取，中国大陆构建更快）
+RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ uv
 
 # cv2 / onnxruntime 运行时依赖（libGL、glib 与 OpenMP）
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
+    UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple/ \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
