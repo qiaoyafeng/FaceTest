@@ -3,8 +3,9 @@ import os
 import struct
 import subprocess
 
-src = r"D:\myworkspace\ArcFaceTest\.tmp\vcredist_x64_2013.exe"
-outdir = r"D:\myworkspace\ArcFaceTest\.tmp\vcredist_cabs"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+src = os.path.join(ROOT, ".tmp", "vcredist_x64_2013.exe")
+outdir = os.path.join(ROOT, ".tmp", "vcredist_cabs")
 os.makedirs(outdir, exist_ok=True)
 
 data = open(src, "rb").read()

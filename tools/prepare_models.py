@@ -27,7 +27,7 @@ def download(url, path, expected=None):
         validate_download(path, expected)
         return
     part = path.with_suffix(path.suffix + ".part")
-    request = urllib.request.Request(url, headers={"User-Agent": "ArcFaceTest-model-preparation"})
+    request = urllib.request.Request(url, headers={"User-Agent": "FaceTest-model-preparation"})
     with urllib.request.urlopen(request, timeout=120) as response, part.open("wb") as target:
         total = 0
         while chunk := response.read(1024 * 1024):
@@ -40,7 +40,7 @@ def download(url, path, expected=None):
 
 
 def archive_asset():
-    request = urllib.request.Request("https://api.github.com/repos/deepinsight/insightface/releases/tags/v0.7", headers={"User-Agent": "ArcFaceTest"})
+    request = urllib.request.Request("https://api.github.com/repos/deepinsight/insightface/releases/tags/v0.7", headers={"User-Agent": "FaceTest"})
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
             release = json.load(response)

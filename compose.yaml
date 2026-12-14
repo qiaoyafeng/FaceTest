@@ -8,10 +8,14 @@ services:
     image: ${APP_IMAGE:-face-check:latest}
     container_name: ${APP_CONTAINER_NAME:-face-check}
     ports:
-      - "${APP_PORT:-8000}:8000"
+      # 容器内外同一端口：监听与发布都使用 .env 的 APP_PORT
+      - "${APP_PORT:-8000}:${APP_PORT:-8000}"
     env_file:
       - .env
     environment:
+      # 覆盖 .env 中可能的本机监听地址，容器内必须 0.0.0.0
+      APP_HOST: 0.0.0.0
+      APP_PORT: ${APP_PORT:-8000}
       ARCFACE_DATA_DIR: /app/data
       INSIGHTFACE_MODEL_ROOT: /app/models/insightface
       INSIGHTFACE_DEVICE: ${INSIGHTFACE_DEVICE:-auto}

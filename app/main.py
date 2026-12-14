@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
@@ -76,6 +76,10 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+# FastAPI 0.168 起构造参数 root_path 已弃用；等价地直接赋值，
+# 每次请求会把前缀注入 scope，供路由与 OpenAPI 生成带前缀 URL
+if config.ROOT_PATH:
+    app.root_path = config.ROOT_PATH
 
 
 # ------------------------------------------------------------------ 请求模型
@@ -235,9 +239,13 @@ app.mount("/static", StaticFiles(directory=str(config.STATIC_DIR)), name="static
 
 
 @app.get("/", include_in_schema=False)
-def index() -> FileResponse:
-    return FileResponse(
-        config.STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"}
+def index() -> Response:
+    # 子路径反代部署时，把 APP_ROOT_PATH 注入页面里的资源前缀占位符
+    html = (config.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    return Response(
+        html.replace("__APP_ROOT__", config.ROOT_PATH),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
     )
 
 

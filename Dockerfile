@@ -6,7 +6,11 @@ FROM python:3.14-slim
 RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ uv
 
 # cv2 / onnxruntime 运行时依赖（libGL、glib 与 OpenMP）
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# apt 源换阿里云 Debian 镜像（同时兼容 sources.list 与 deb822 的 .sources）
+RUN for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do \
+        if [ -f "$f" ]; then sed -i 's|deb.debian.org|mirrors.aliyun.com|g' "$f"; fi; \
+    done \
+    && apt-get update && apt-get install -y --no-install-recommends \
     libgl1 libglib2.0-0 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -26,12 +30,14 @@ COPY tools ./tools
 
 ENV ARCFACE_DATA_DIR=/app/data \
     INSIGHTFACE_MODEL_ROOT=/app/models/insightface \
-    ARCFACE_HOST=0.0.0.0
+    APP_HOST=0.0.0.0 \
+    APP_PORT=8000
 
 EXPOSE 8000
 
+# 健康检查端口跟随 APP_PORT（compose 会注入，容器内外一致）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).status == 200 else 1)"
+    CMD python -c "import os,urllib.request,sys; port=os.environ.get('APP_PORT','8000'); sys.exit(0 if urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=5).status == 200 else 1)"
 
-# 实时比对会话保存在进程内存，必须单 worker
-CMD ["uv", "run", "--frozen", "--no-sync", "--extra", "insightface-gpu", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# 实时比对会话保存在进程内存，必须单 worker；监听地址/端口由 APP_HOST、APP_PORT 决定
+CMD ["uv", "run", "--frozen", "--no-sync", "--extra", "insightface-gpu", "python", "-m", "app"]

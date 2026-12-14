@@ -8,6 +8,13 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
+  // 子路径反代部署：从页面注入的 <meta name="app-root"> 读取对外前缀（如 /ipt/face-check）
+  const APP_ROOT = ($('meta[name="app-root"]')?.content || "").replace(/\/+$/, "");
+
+  // 根绝对路径补上部署前缀；其他形式原样返回
+  const rooted = (path) =>
+    typeof path === "string" && path.startsWith("/") ? APP_ROOT + path : path;
+
   const LIVENESS_TEXT = {
     1: "真人",
     0: "非真人（疑似照片）",
@@ -154,7 +161,7 @@
     };
     let response;
     try {
-      response = await fetch(path, opts);
+      response = await fetch(rooted(path), opts);
     } catch (error) {
       throw new Error("无法连接服务，请确认 uvicorn 已启动");
     }
@@ -511,7 +518,7 @@
   function avatarHtml(user, sizeClass = "") {
     const initial = esc((user.name || "?").slice(0, 1));
     const photo = user.photo_url
-      ? `<img src="${esc(user.photo_url)}" alt="${esc(user.name)}" onerror="this.remove()">`
+      ? `<img src="${esc(rooted(user.photo_url))}" alt="${esc(user.name)}" onerror="this.remove()">`
       : "";
     return `<div class="avatar ${sizeClass}"><span>${initial}</span>${photo}</div>`;
   }
@@ -987,7 +994,7 @@
         </div>
         <p>${esc(result.message)} · ${result.elapsed_ms || 0} ms · ${esc(JSON.stringify(result.stages || {}))}</p>
         <p>质量：${esc(JSON.stringify(result.metrics || {}))} · 活体分数：${result.liveness_score ?? "—"}</p>
-        ${result.snapshot_url ? `<button type="button" class="snapshot-link" data-full="${esc(result.snapshot_url)}">查看比对抓拍图 →</button>` : ""}
+        ${result.snapshot_url ? `<button type="button" class="snapshot-link" data-full="${esc(rooted(result.snapshot_url))}">查看比对抓拍图 →</button>` : ""}
       </div>`;
   }
 
@@ -1042,7 +1049,7 @@
             </td>
             <td>
               ${record.snapshot_url
-                ? `<img class="thumb" src="${esc(record.snapshot_url)}" alt="抓拍" data-full="${esc(record.snapshot_url)}">`
+                ? `<img class="thumb" src="${esc(rooted(record.snapshot_url))}" alt="抓拍" data-full="${esc(rooted(record.snapshot_url))}">`
                 : '<span class="muted">无</span>'}
             </td>
           </tr>`;

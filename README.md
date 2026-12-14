@@ -23,7 +23,7 @@
 ## 2. 目录结构
 
 ```text
-ArcFaceTest/                 # 推荐仓库/服务器部署目录名：face-check（如 /opt/face-check）
+FaceTest/                    # 推荐仓库/服务器部署目录名：face-check（如 /opt/face-check）
 ├─ app/
 │  ├─ config.py            # 配置（.env / 环境变量）
 │  ├─ arcface.py           # 虹软 SDK ctypes 封装（可选，仅 Windows 启用 ArcFace 时加载）
@@ -145,17 +145,13 @@ Windows 与 Linux 均可使用上述正斜杠路径（Windows 也可写成 `tool
 
 旧 `.env` 若包含 `ARCFACE_REQUIRE_LIVENESS=false`，请先改为 `true`，否则启动会明确报配置冲突；程序不修改已有凭据。
 
-Windows：双击 `run.bat`（默认同步 GPU extra、单 worker），或：
-
-```bat
-uv run --frozen --extra insightface-gpu uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
-```
-
-Linux：
+Windows：双击 `run.bat`（默认同步 GPU extra、单 worker）。Linux 使用同一入口：
 
 ```bash
-uv run --frozen --extra insightface-gpu uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+uv run --frozen --extra insightface-gpu python -m app
 ```
+
+监听地址与端口读取 `.env` 的 `APP_HOST` / `APP_PORT`（默认 `0.0.0.0:8000`，Docker 部署容器内外一致）。
 
 `onnxruntime-gpu` 若提示找不到 CUDA/cuDNN 库，按其报错提示设置 `LD_LIBRARY_PATH`（或安装系统 CUDA 运行时），并确认 NVIDIA 驱动版本兼容。
 
@@ -180,7 +176,8 @@ cp .env.example .env
 | `COMPOSE_PROJECT_NAME` | `face-check` | Compose 项目名（容器/网络前缀） |
 | `APP_CONTAINER_NAME` | `face-check` | 容器名 |
 | `APP_IMAGE` | `face-check:latest` | 镜像名 |
-| `APP_PORT` | `8000` | 宿主机对外端口（容器内固定 8000） |
+| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8000` | 服务监听地址与端口，容器内外一致 |
+| `APP_ROOT_PATH` | 空 | 反向代理子路径前缀（如 `/ipt/face-check`，不带末尾斜杠），留空为域名根部署 |
 | `APP_DATA_DIR` / `APP_MODELS_DIR` | `./data` / `./models` | 宿主机数据与模型目录，挂载到 `/app/data`、`/app/models` |
 
 **2）准备模型**（二选一）
@@ -216,6 +213,35 @@ docker compose up -d --build          # 更新代码/依赖后重建
 > 浏览器需通过 `http://127.0.0.1:8000`（或 HTTPS 反向代理）访问才能使用摄像头。
 > 容器以 root 运行，`./data` 与 `./models` 中的文件属主为 root；如需非 root 可自行在 `compose.yaml` 增加 `user: "UID:GID"` 并确保目录可写。
 > GPU 容器内 CUDA/cuDNN 库由 `onnxruntime-gpu[cuda,cudnn]` 的 nvidia-* 轮子提供，宿主只需驱动与 toolkit，无需安装 CUDA。
+
+**5）子路径反向代理部署（如 `/ipt/face-check/`）**
+
+服务通过 `APP_ROOT_PATH` 支持挂在域名的任意子路径下，nginx 只需按现有方式做前缀剥离转发，不需要为静态资源单独加规则：
+
+```bash
+# .env 增加（不带末尾斜杠；部署在域名根时留空）
+APP_ROOT_PATH=/ipt/face-check
+```
+
+页面由服务端注入前缀：`<link>`/`<script>`、接口请求、抓拍图与 CSV 导出链接都会带上该前缀，`FastAPI(root_path=...)` 同时让 `/docs` 等生成带前缀的 URL。
+
+```nginx
+# 可选：需路径访问时补斜杠
+location = /ipt/face-check { return 301 /ipt/face-check/; }
+
+location /ipt/face-check/ {
+    proxy_pass http://127.0.0.1:8000/;   # 末尾的 / 剥掉前缀，路径转发到后端根
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "Upgrade";
+}
+```
+
+注意：`location` 前缀需与对外完整路径一致（HTML 能打开就说明已一致）；修改 `.env` 后重启容器（更新代码时用 `docker compose up -d --build`）。
 
 ---
 
@@ -437,7 +463,7 @@ POST /api/compare/live
 | `FACE_CONFIRM_FRAMES` | `1` | 实时连续确认帧数，可设 3 做实验 |
 | `FACE_SESSION_TTL` / `FACE_MAX_SESSIONS` | `30` / `512` | 单 worker 会话闲置秒数及数量上限 |
 | `ARCFACE_MOCK` | `0` | 可选：`1` 启用虹软模拟模式（界面联调） |
-| `ARCFACE_HOST` / `ARCFACE_PORT` | `127.0.0.1` / `8000` | 监听地址（`run.bat` 固定 8000） |
+| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8000` | 服务监听地址与端口（`run.bat`、容器同一套配置） |
 | `ARCFACE_DATA_DIR` | `data` | 数据目录 |
 | `ARCFACE_MAX_IMAGE_SIDE` | `1600` | 送入算法前的长边上限 |
 
@@ -479,7 +505,7 @@ POST /api/compare/live
 ```bat
 netstat -ano | findstr :8000
 ```
-换端口启动：`--port 8010`，同时修改 `run.bat`。
+换端口：修改 `.env` 的 `APP_PORT` 后重启（`run.bat` 与 Docker 均生效）。
 
 **Q6：想先看界面但没有可用模型或凭据**
 InsightFace 需先按第 4.3 节准备模型；启用 ArcFace 时也可把 `.env` 中 `ARCFACE_MOCK=1`，重启后为虹软模拟模式（会显示醒目的「模拟模式」标记）。

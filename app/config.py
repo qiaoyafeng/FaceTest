@@ -61,6 +61,12 @@ def _env_float(*names: str, default: float) -> float:
         return default
 
 
+def _env_prefix(name: str) -> str:
+    """子路径前缀：统一成 /a/b 形式；空值表示部署在域名根。"""
+    value = _env(name).strip().strip("/")
+    return f"/{value}" if value else ""
+
+
 # ---------------------------------------------------------------- 路径
 DATA_DIR = Path(_env("ARCFACE_DATA_DIR", default=str(BASE_DIR / "data"))).resolve()
 NATIVE_DIR = Path(_env("ARCFACE_NATIVE_DIR", default=str(BASE_DIR / "native"))).resolve()
@@ -93,8 +99,11 @@ MAX_IMAGE_SIDE = _env_int("ARCFACE_MAX_IMAGE_SIDE", default=1600)
 MOCK = _env_bool("ARCFACE_MOCK", default=False)
 
 # ---------------------------------------------------------------- Web 服务
-HOST = _env("ARCFACE_HOST", default="127.0.0.1")
-PORT = _env_int("ARCFACE_PORT", default=8000)
+# 监听套接字：本地运行与容器共用同一套 APP_HOST / APP_PORT（默认 0.0.0.0:8000）
+HOST = _env("APP_HOST", default="0.0.0.0")
+PORT = _env_int("APP_PORT", default=8000)
+# 反向代理子路径（如 /ipt/face-check），用于静态资源、接口与 /docs 的带前缀 URL
+ROOT_PATH = _env_prefix("APP_ROOT_PATH")
 
 COMPARE_MODEL_NAME = {1: "生活照模型", 2: "证件照模型"}.get(COMPARE_MODEL, f"模型 {COMPARE_MODEL}")
 
