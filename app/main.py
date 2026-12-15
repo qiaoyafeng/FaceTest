@@ -18,6 +18,8 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import config, db
 from .engines.base import FaceError
@@ -70,6 +72,37 @@ async def lifespan(_: FastAPI):
         await run_in_threadpool(registry.stop)
 
 
+class RootPathMiddleware:
+    """子路径反代兼容：把请求 path 归一成带 APP_ROOT_PATH 前缀的形式。
+
+    Starlette 按 scope["root_path"] 从 path 中剥离前缀来匹配路由与静态挂载。
+    若反向代理已剥离前缀（如 proxy_pass http://127.0.0.1:8000/），Mount 会把
+    子作用域的 root_path 叠成「前缀+挂载点」，而 path 无前缀可剥，静态文件就会 404。
+    在路由前补齐前缀后，代理剥离或不剥离前缀两种写法都能正确匹配。
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        root = config.ROOT_PATH
+        if root and scope["type"] in ("http", "websocket"):
+            path = scope.get("path", "")
+            if path == root:
+                scope = dict(scope)
+                scope["path"] = root + "/"
+                raw = scope.get("raw_path")
+                if raw is not None:
+                    scope["raw_path"] = raw + b"/"
+            elif not path.startswith(root + "/"):
+                scope = dict(scope)
+                scope["path"] = root + path
+                raw = scope.get("raw_path")
+                if raw is not None:
+                    scope["raw_path"] = root.encode() + raw
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(
     title="人脸比对台",
     description="基于 InsightFace 2.1 的人脸注册 / 1:1 比对 / 记录服务（可选启用 Windows ArcFace）",
@@ -77,9 +110,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 # FastAPI 0.168 起构造参数 root_path 已弃用；等价地直接赋值，
-# 每次请求会把前缀注入 scope，供路由与 OpenAPI 生成带前缀 URL
-if config.ROOT_PATH:
-    app.root_path = config.ROOT_PATH
+# 每次请求会把前缀注入 scope，供路由剥离与 OpenAPI 生成带前缀 URL
+app.root_path = config.ROOT_PATH
+app.add_middleware(RootPathMiddleware)
 
 
 # ------------------------------------------------------------------ 请求模型
@@ -188,8 +221,20 @@ def _safe_remove(base: Path, filename: str | None) -> None:
 
 # ------------------------------------------------------------------ 异常处理
 @app.exception_handler(FaceError)
-async def face_exception_handler(_: Request, exc: FaceError) -> JSONResponse:
+async def face_exception_handler(request: Request, exc: FaceError) -> JSONResponse:
+    logger.warning("接口失败 %s %s -> HTTP %s code=%s：%s", request.method, request.url.path, exc.status, exc.code, exc)
     return JSONResponse(status_code=exc.status, content={"detail": {"code": exc.code, "message": str(exc)}})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        code, message = detail.get("code") or "-", detail.get("message") or str(detail)
+    else:
+        code, message = "-", str(detail)
+    logger.warning("接口失败 %s %s -> HTTP %s code=%s：%s", request.method, request.url.path, exc.status_code, code, message)
+    return JSONResponse(status_code=exc.status_code, content={"detail": detail}, headers=exc.headers)
 
 
 ERROR_STATUS = {
@@ -295,8 +340,15 @@ def register(payload: RegisterPayload) -> dict:
 
     data = decode_image_payload(payload.image)
     results, states = pipeline.enroll_all(data)
+    for engine_name, state in states.items():
+        if not state.get("ready"):
+            logger.warning("注册引擎 %s 未通过 code=%s：%s", engine_name, state.get("code"), state.get("message"))
     if not results:
-        raise HTTPException(status_code=422, detail={"code": "enrollment_failed", "message": "已启用的人脸引擎均未完成注册，请检查质量和引擎状态", "engines": states})
+        reasons = "；".join(dict.fromkeys(state.get("message") or state.get("code") or "未知原因" for state in states.values()))
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "enrollment_failed", "message": reasons or "已启用的人脸引擎均未完成注册，请检查质量和引擎状态", "engines": states},
+        )
     bgr, _, _ = decode_image(data)
     photo = _save_face_crop(bgr, next(iter(results.values())).box)
 
@@ -391,6 +443,8 @@ def compare(payload: ComparePayload, request: Request) -> dict:
     registry.get(name)
     template = db.get_template(user["id"], name, registry.status()[name])
     result = pipeline.verify(name, data, template)
+    if not result["success"]:
+        logger.info("比对未通过 user=%s 引擎=%s status=%s：%s", user["id"], name, result["status"], result["message"])
     result["record_id"] = _persist_result(user, data, request, result)
     return result
 
@@ -412,6 +466,7 @@ def _persist_result(user, data, request, result):
             config_fingerprint=result["config_fingerprint"], stages=result["stages"],
             metrics={
                 **result["metrics"], "quality_thresholds": result["quality_thresholds"],
+                "quality_failures": result.get("quality_failures", []),
                 "liveness_threshold": result["liveness_threshold"], "devices": result["devices"],
                 "fallback_reasons": result["fallback_reasons"],
             },

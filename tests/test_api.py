@@ -1,4 +1,5 @@
 import base64
+import logging
 import pytest
 from fastapi.testclient import TestClient
 from app import config, main, db
@@ -94,3 +95,60 @@ def test_supplement_failure_preserves_existing_feature(api):
     engines["insightface"].faces = 0
     assert client.post(f"/api/users/{uid}/faces", json=dict(engine="insightface")).status_code == 422
     assert db.get_template(uid, "insightface", engines["insightface"].status()) == original
+
+
+def test_subpath_with_stripping_proxy(api, monkeypatch):
+    """nginx 已剥离前缀（proxy_pass .../）：后端收到无前缀路径，静态挂载仍要 200。"""
+    client, _ = api
+    monkeypatch.setattr(config, "ROOT_PATH", "/ipt/face-check")
+    monkeypatch.setattr(main.app, "root_path", "/ipt/face-check")
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "/ipt/face-check/static/app.js" in page.text
+    assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/api/health").status_code == 200
+
+
+def test_subpath_with_non_stripping_proxy(api, monkeypatch):
+    """nginx 未剥离前缀（proxy_pass 不带尾斜杠）：后端收到带前缀路径也要正常。"""
+    client, _ = api
+    monkeypatch.setattr(config, "ROOT_PATH", "/ipt/face-check")
+    monkeypatch.setattr(main.app, "root_path", "/ipt/face-check")
+    assert client.get("/ipt/face-check").status_code == 200
+    assert client.get("/ipt/face-check/").status_code == 200
+    assert client.get("/ipt/face-check/static/styles.css").status_code == 200
+    assert client.get("/ipt/face-check/static/app.js").status_code == 200
+    assert client.get("/ipt/face-check/api/health").status_code == 200
+
+
+def test_failed_request_logs_specific_reason(api, monkeypatch, caplog):
+    client, _ = api
+    monkeypatch.setattr(main.pipeline, "policy", Settings(quality_enabled=True))
+    with caplog.at_level(logging.WARNING, logger="arcface"):
+        response = register(client)
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["code"] == "enrollment_failed"
+    assert "人脸质量不达标" in detail["message"] and "要求 ≥ 30" in detail["message"]
+    for state in detail["engines"].values():
+        assert state["code"] == "low_quality"
+        assert "清晰度" in state["message"] and "要求 ≥ 30" in state["message"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "接口失败 POST /api/users -> HTTP 422 code=enrollment_failed" in logs
+    assert "注册引擎 arcsoft 未通过 code=low_quality" in logs
+    assert "要求 ≥ 30" in logs
+    assert db.count_users() == 0
+
+
+def test_compare_failure_logs_reason(api, caplog):
+    client, engines = api
+    uid = register(client).json()["id"]
+    engines["arcsoft"].score = 0.6
+    payload = dict(user_id=uid, image=base64.b64encode(picture()).decode(), engine="arcsoft")
+    with caplog.at_level(logging.INFO, logger="arcface"):
+        result = client.post("/api/compare", json=payload).json()
+    assert result["status"] == "low_similarity"
+    assert "相似度 0.6 低于阈值 0.8" in result["message"]
+    logs = "\n".join(record.getMessage() for record in caplog.records)
+    assert "比对未通过" in logs and "low_similarity" in logs and "低于阈值 0.8" in logs

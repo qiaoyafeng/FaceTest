@@ -136,3 +136,44 @@ def test_liveness_capability_missing_is_rejected():
     engines["arcsoft"].status = lambda: {**original(), "liveness_supported": False}
     result = pipeline.verify("arcsoft", picture(), Template("arcsoft", "test", "hash", b"feature"))
     assert result["reason"] == "liveness_unsupported"
+
+
+def test_quality_failure_message_lists_metrics_and_requirements():
+    pipeline, _ = make_pipeline()
+    pipeline.policy = Settings(quality_enabled=True, min_face_size=200, brightness_min=200)
+    result = pipeline.verify("arcsoft", picture(), Template("arcsoft", "test", "hash", b"feature"))
+    assert result["status"] == "low_quality"
+    assert result["message"].startswith("人脸质量不达标：")
+    assert "人脸尺寸 140px 不达标（要求 ≥ 200px）" in result["message"]
+    assert "清晰度" in result["message"] and "要求 ≥ 30" in result["message"]
+    assert "画面过暗：亮度 120 不达标（要求 200~225）" in result["message"]
+    assert len(result["quality_failures"]) == 3
+
+
+def test_enroll_low_quality_raises_specific_reason():
+    pipeline, engines = make_pipeline()
+    pipeline.policy = Settings(quality_enabled=True)
+    with pytest.raises(FaceError) as error:
+        pipeline.enroll("arcsoft", picture())
+    assert error.value.code == "low_quality"
+    assert "清晰度" in error.value.message and "要求 ≥ 30" in error.value.message
+    assert engines["arcsoft"].calls == []
+
+
+def test_liveness_and_similarity_failures_report_values_and_thresholds():
+    pipeline, _ = make_pipeline(live=None)
+    result = pipeline.verify("arcsoft", picture(), Template("arcsoft", "test", "hash", b"feature"))
+    assert result["status"] == "liveness_failed"
+    assert "未返回活体结果" in result["message"]
+    pipeline, _ = make_pipeline(score=0.6)
+    result = pipeline.verify("arcsoft", picture(), Template("arcsoft", "test", "hash", b"feature"))
+    assert result["status"] == "low_similarity"
+    assert "相似度 0.6 低于阈值 0.8" in result["message"]
+
+
+def test_insightface_liveness_message_reports_score_and_threshold():
+    pipeline, engines = make_pipeline()
+    engines["insightface"].live = 0
+    result = pipeline.verify("insightface", picture(), Template("insightface", "test", "hash", b"feature"))
+    assert result["status"] == "liveness_failed"
+    assert "活体分数 0.9500（要求 ≥ 0.8）" in result["message"]

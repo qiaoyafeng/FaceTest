@@ -216,14 +216,14 @@ docker compose up -d --build          # 更新代码/依赖后重建
 
 **5）子路径反向代理部署（如 `/ipt/face-check/`）**
 
-服务通过 `APP_ROOT_PATH` 支持挂在域名的任意子路径下，nginx 只需按现有方式做前缀剥离转发，不需要为静态资源单独加规则：
+服务通过 `APP_ROOT_PATH` 支持挂在域名的任意子路径下，nginx 只需按现有方式做前缀转发（`proxy_pass` 末尾带 `/` 剥离前缀或不带 `/` 保留前缀均可），不需要为静态资源单独加规则：
 
 ```bash
 # .env 增加（不带末尾斜杠；部署在域名根时留空）
 APP_ROOT_PATH=/ipt/face-check
 ```
 
-页面由服务端注入前缀：`<link>`/`<script>`、接口请求、抓拍图与 CSV 导出链接都会带上该前缀，`FastAPI(root_path=...)` 同时让 `/docs` 等生成带前缀的 URL。
+页面由服务端注入前缀：`<link>`/`<script>`、接口请求、抓拍图与 CSV 导出链接都会带上该前缀；服务端同时按 `root_path` 剥离路由前缀并让 `/docs` 等生成带前缀的 URL，因此代理是否已剥离前缀都能正常匹配（含 `/static`、`/media` 挂载）。
 
 ```nginx
 # 可选：需路径访问时补斜杠
@@ -400,7 +400,7 @@ POST /api/compare/live
   "box": { "left": 120, "top": 80, "right": 360, "bottom": 320, "orient": 1 },
   "width": 640,
   "height": 480,
-  "message": "相似度 0.61 低于阈值 0.80，请调整角度或光线，系统会自动继续比对"
+  "message": "相似度 0.6132 低于阈值 0.8，请调整角度或光线"
 }
 
 // 成功（只有这种结果会生成记录）
@@ -423,7 +423,7 @@ POST /api/compare/live
 | `multi_face` | 画面中多张人脸 | 提示保持画面中只有一人，继续 |
 | `low_similarity` | 相似度低于阈值 | 红色提示并显示相似度，继续 |
 | `liveness_failed` | 强制活体未通过或未知 | 提示真人实时拍摄，继续 |
-| `low_quality` | 尺寸、清晰度或曝光不达标 | 改善采集条件 |
+| `low_quality` | 尺寸、清晰度或曝光不达标（message 含实测值与要求阈值） | 根据提示改善采集条件 |
 | `feature_missing` | 当前引擎模板缺失或不兼容 | 在原人员上补录 |
 | `confirming` | 当前帧通过，连续帧数未达到 | 保持姿态，继续 |
 | `success` | 匹配成功 | 停止抓拍、展示成功结果并生成记录 |
@@ -438,6 +438,8 @@ POST /api/compare/live
 | `bad_image` | 400 | 图片无法解码 |
 | `duplicate_employee_no` | 409 | 工号已存在 |
 | `sdk_error` | 500 | 其他算法错误（message 含中文原因与错误码） |
+
+质量或采集不达标时，`message` 会给出具体原因与要求，例如：`人脸质量不达标：清晰度 12.3 不达标（要求 ≥ 30）；画面过暗：亮度 21 不达标（要求 30~225）`。所有接口失败（4xx/5xx）都会在服务日志输出 `接口失败 <方法> <路径> -> HTTP <状态码> code=<code>：<message>`，比对未通过也会记录具体 status 与 message。
 
 ---
 
